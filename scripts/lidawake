@@ -2,26 +2,101 @@
 # Linux lidawake. Holds a logind lid lock until this process exits.
 set -euo pipefail
 
-pid_file="${LIDAWAKE_PID_FILE:-/tmp/lidawake.pid}"
-
 fail() {
   printf 'lidawake: %s\n' "$1" >&2
   exit 1
 }
 
-running_pid() {
-  local pid
-  [[ -f "$pid_file" ]] || return 1
-  pid="$(tr -d '[:space:]' <"$pid_file")"
-  if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
-    rm -f "$pid_file"
+default_pid_file() {
+  if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && -O "$XDG_RUNTIME_DIR" ]]; then
+    printf '%s/lidawake.pid\n' "$XDG_RUNTIME_DIR"
+  elif [[ -n "${HOME:-}" ]]; then
+    printf '%s/lidawake/lidawake.pid\n' "${XDG_STATE_HOME:-$HOME/.local/state}"
+  else
+    fail "cannot determine a per-user pid file directory (set XDG_RUNTIME_DIR or LIDAWAKE_PID_FILE)"
+  fi
+}
+
+pid_file="${LIDAWAKE_PID_FILE:-$(default_pid_file)}"
+
+is_lidawake_process() {
+  local pid="$1"
+  local uid
+  uid="$(ps -p "$pid" -o uid= 2>/dev/null | tr -d '[:space:]')" || return 1
+  [[ "$uid" == "$(id -u)" ]] || return 1
+
+  if [[ -r "/proc/${pid}/cmdline" ]]; then
+    local arg0="" arg1="" base0
+    {
+      IFS= read -r -d '' arg0 || true
+      IFS= read -r -d '' arg1 || true
+    } <"/proc/${pid}/cmdline"
+    [[ -n "$arg0" ]] || return 1
+    base0="$(basename -- "$arg0")"
+    [[ "$base0" == "lidawake" ]] && return 0
+    if [[ "$base0" == "bash" && -n "$arg1" && "$(basename -- "$arg1")" == "lidawake" ]]; then
+      return 0
+    fi
     return 1
   fi
-  if kill -0 "$pid" 2>/dev/null; then
+
+  local args arg0 rest base0
+  args="$(ps -p "$pid" -o args= 2>/dev/null)" || return 1
+  args="${args#"${args%%[![:space:]]*}"}"
+  [[ -n "$args" ]] || return 1
+  arg0="${args%%[[:space:]]*}"
+  base0="$(basename -- "$arg0")"
+  [[ "$base0" == "lidawake" ]] && return 0
+  if [[ "$base0" == "bash" && "$args" == *[[:space:]]* ]]; then
+    rest="${args#"$arg0"}"
+    rest="${rest#"${rest%%[![:space:]]*}"}"
+    rest="${rest% on}"
+    [[ -n "$rest" && "$(basename -- "$rest")" == "lidawake" ]] && return 0
+  fi
+  return 1
+}
+
+remove_owned_pid_file() {
+  if [[ ! -L "$pid_file" && -f "$pid_file" && -O "$pid_file" ]]; then
+    rm -f "$pid_file"
+  fi
+}
+
+write_pid_file() {
+  local pid_dir tmp_pid
+  pid_dir="$(dirname -- "$pid_file")"
+  if [[ ! -d "$pid_dir" ]]; then
+    (umask 077 && mkdir -p "$pid_dir")
+  fi
+  if [[ -L "$pid_file" ]]; then
+    fail "pid file must not be a symlink: $pid_file"
+  fi
+  if [[ -e "$pid_file" && ( ! -f "$pid_file" || ! -O "$pid_file" ) ]]; then
+    fail "pid file must be a regular file owned by current user: $pid_file"
+  fi
+
+  tmp_pid="$(umask 077 && mktemp "${pid_dir}/.lidawake.pid.XXXXXX")"
+  printf '%s\n' "$$" >"$tmp_pid"
+  chmod 0600 "$tmp_pid"
+  if ! mv -f "$tmp_pid" "$pid_file"; then
+    rm -f "$tmp_pid"
+    fail "could not write pid file: $pid_file"
+  fi
+}
+
+running_pid() {
+  local pid
+  [[ ! -L "$pid_file" && -f "$pid_file" && -O "$pid_file" ]] || return 1
+  pid="$(tr -d '[:space:]' <"$pid_file")"
+  if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
+    remove_owned_pid_file
+    return 1
+  fi
+  if kill -0 "$pid" 2>/dev/null && is_lidawake_process "$pid"; then
     printf '%s\n' "$pid"
     return 0
   fi
-  rm -f "$pid_file"
+  remove_owned_pid_file
   return 1
 }
 
@@ -47,7 +122,7 @@ cmd_off() {
       kill -KILL "$pid" 2>/dev/null || true
     fi
   fi
-  rm -f "$pid_file"
+  remove_owned_pid_file
   printf 'lidawake: lid sleep is on\n' >&2
 }
 
@@ -63,7 +138,7 @@ cmd_on() {
   fi
   command -v systemd-inhibit >/dev/null 2>&1 || fail "systemd-inhibit is not installed"
 
-  printf '%s\n' "$$" >"$pid_file"
+  write_pid_file
 
   local child="" restored=0
   cleanup() {
@@ -72,7 +147,7 @@ cmd_on() {
       restored=1
       printf 'lidawake: normal lid sleep restored\n' >&2
     fi
-    rm -f "$pid_file"
+    remove_owned_pid_file
     if [[ -n "$child" ]] && kill -0 "$child" 2>/dev/null; then
       kill -TERM "$child" 2>/dev/null || true
       wait "$child" 2>/dev/null || true

@@ -44,6 +44,7 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 [[ "$ready" -eq 1 ]]
+[[ "$(stat -f '%Lp' "$PIDFILE")" == "600" ]]
 
 # Match this test's process only. A user session elsewhere may hold one too.
 asserted=0
@@ -120,5 +121,32 @@ done
 "$BIN" off >/dev/null
 rm -f "$lidfile"
 [[ "$("$BIN" status)" == "stopped" ]]
+
+echo "refuses symlink pid file without truncating target"
+symdir="$(mktemp -d "${TMPDIR:-/tmp}/lidawake-sym.XXXXXX")"
+target="$symdir/target"
+printf 'keep-me\n' >"$target"
+ln -s "$target" "$symdir/pid"
+set +e
+LIDAWAKE_PID_FILE="$symdir/pid" "$BIN" on >"$symdir/on.out" 2>"$symdir/on.err"
+code=$?
+set -e
+[[ "$code" -eq 1 ]]
+[[ "$(cat "$target")" == "keep-me" ]]
+rm -rf "$symdir"
+
+echo "ignores negative pid and non-lidawake process pid"
+printf '%s\n' "-1" >"$PIDFILE"
+[[ "$("$BIN" status)" == "stopped" ]]
+"$BIN" off >/dev/null
+
+sleep 30 &
+decoy=$!
+printf '%s\n' "$decoy" >"$PIDFILE"
+[[ "$("$BIN" status)" == "stopped" ]]
+"$BIN" off >/dev/null
+kill -0 "$decoy" 2>/dev/null
+kill "$decoy" 2>/dev/null || true
+wait "$decoy" 2>/dev/null || true
 
 echo "ok"

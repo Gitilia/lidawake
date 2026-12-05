@@ -141,6 +141,64 @@ grep -q -- "--inhibit suspend" "$fake_log"
 grep -q -- "--inhibit idle" "$fake_log"
 run_bin off >/dev/null
 
+echo "refuses symlink pid file without truncating target"
+target="$work/target"
+printf 'keep-me\n' >"$target"
+ln -s "$target" "$work/sym.pid"
+set +e
+(
+  unset XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DESKTOP_SESSION
+  export PATH="$work:$REAL_PATH"
+  export LIDAWAKE_PID_FILE="$work/sym.pid"
+  export LIDAWAKE_FAKE_LOG="$fake_log"
+  exec "$BIN" on
+) >"$work/sym.out" 2>"$work/sym.err"
+code=$?
+set -e
+[[ "$code" -eq 1 ]]
+[[ "$(cat "$target")" == "keep-me" ]]
+rm -f "$work/sym.pid"
+
+echo "pid file is created with mode 0600"
+(
+  unset XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DESKTOP_SESSION
+  export PATH="$work:$REAL_PATH"
+  export LIDAWAKE_PID_FILE="$pidfile"
+  export LIDAWAKE_FAKE_LOG="$fake_log"
+  exec "$BIN" on
+) >"$work/mode-on.log" 2>&1 &
+mode_holder=$!
+ready=0
+for _ in $(seq 1 50); do
+  if [[ "$(run_bin status)" == "running $mode_holder" ]]; then
+    ready=1
+    break
+  fi
+  sleep 0.1
+done
+[[ "$ready" -eq 1 ]]
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  mode="$(stat -f '%Lp' "$pidfile")"
+else
+  mode="$(stat -c '%a' "$pidfile")"
+fi
+[[ "$mode" == "600" ]]
+run_bin off >/dev/null
+
+echo "ignores negative pid and non-lidawake process pid"
+printf '%s\n' "-1" >"$pidfile"
+[[ "$(run_bin status)" == "stopped" ]]
+run_bin off >/dev/null
+
+sleep 30 &
+decoy=$!
+printf '%s\n' "$decoy" >"$pidfile"
+[[ "$(run_bin status)" == "stopped" ]]
+run_bin off >/dev/null
+kill -0 "$decoy" 2>/dev/null
+kill "$decoy" 2>/dev/null || true
+wait "$decoy" 2>/dev/null || true
+
 if [[ "$(uname -s)" == "Linux" ]] && command -v systemd-inhibit >/dev/null 2>&1; then
   if PATH="$REAL_PATH" systemd-inhibit --what=handle-lid-switch:idle --who=lidawake-probe --why=probe --mode=block true >/dev/null 2>&1; then
     echo "live logind lock"

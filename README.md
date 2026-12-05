@@ -56,7 +56,7 @@ On GNOME, `lidawake` also runs `gnome-session-inhibit` when that command is inst
 
 ## Config
 
-There is no config file. `LIDAWAKE_PID_FILE` sets the pid file path. The default is `/tmp/lidawake.pid`.
+There is no config file. `LIDAWAKE_PID_FILE` sets the pid file path. By default it lives in a per-user directory (`DARWIN_USER_TEMP_DIR` on macOS, `XDG_RUNTIME_DIR` or `$XDG_STATE_HOME/lidawake` on Linux) with mode `0600`.
 
 ## How it works
 
