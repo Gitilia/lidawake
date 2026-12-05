@@ -7,10 +7,24 @@ import IOKit.pwr_mgt
 /// The bit is sticky: closing the IOKit connection does not clear it.
 private let kPMSetClamshellSleepState: UInt32 = 12
 
+private func defaultPIDFile() -> String {
+    let size = confstr(_CS_DARWIN_USER_TEMP_DIR, nil, 0)
+    if size > 0 {
+        var buffer = [CChar](repeating: 0, count: size)
+        if confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, size) == size {
+            let dir = String(cString: buffer)
+            return (dir as NSString).appendingPathComponent("lidawake.pid")
+        }
+    }
+    let fallback = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/lidawake", isDirectory: true)
+    return fallback.appendingPathComponent("lidawake.pid").path
+}
+
 private let pidFile: String = {
     let env = ProcessInfo.processInfo.environment["LIDAWAKE_PID_FILE"] ?? ""
     if env.isEmpty {
-        return "/tmp/lidawake.pid"
+        return defaultPIDFile()
     }
     return env
 }()
@@ -151,15 +165,82 @@ private func releaseIdleAssertion() {
     }
 }
 
+private func ensureParentDirectory(for path: String) throws {
+    let parent = (path as NSString).deletingLastPathComponent
+    guard !parent.isEmpty else { return }
+    var isDir: ObjCBool = false
+    if !FileManager.default.fileExists(atPath: parent, isDirectory: &isDir) {
+        try FileManager.default.createDirectory(
+            atPath: parent,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+    }
+}
+
 private func writePIDFile() {
-    let body = "\(getpid())\n"
-    do {
-        try body.write(toFile: pidFile, atomically: true, encoding: .utf8)
-    } catch {
+    let cleanupAndFail: (String) -> Never = { message in
         releaseIdleAssertion()
         _ = setClamshellSleepDisabled(false)
         closeRootDomain()
-        fail("could not write pid file \(pidFile): \(error.localizedDescription)")
+        fail(message)
+    }
+
+    do {
+        try ensureParentDirectory(for: pidFile)
+    } catch {
+        cleanupAndFail("could not create pid directory for \(pidFile): \(error.localizedDescription)")
+    }
+
+    let fd = open(pidFile, O_WRONLY | O_CREAT | O_NOFOLLOW, mode_t(0o600))
+    if fd < 0 {
+        let err = String(cString: strerror(errno))
+        cleanupAndFail("could not open pid file \(pidFile): \(err)")
+    }
+    defer { close(fd) }
+
+    var st = stat()
+    guard fstat(fd, &st) == 0 else {
+        let err = String(cString: strerror(errno))
+        cleanupAndFail("could not stat pid file \(pidFile): \(err)")
+    }
+    guard (st.st_mode & S_IFMT) == S_IFREG else {
+        cleanupAndFail("pid file is not a regular file: \(pidFile)")
+    }
+    guard st.st_uid == geteuid() else {
+        cleanupAndFail("pid file is not owned by current user: \(pidFile)")
+    }
+    guard fchmod(fd, mode_t(0o600)) == 0 else {
+        let err = String(cString: strerror(errno))
+        cleanupAndFail("could not chmod pid file \(pidFile): \(err)")
+    }
+    guard ftruncate(fd, 0) == 0 else {
+        let err = String(cString: strerror(errno))
+        cleanupAndFail("could not truncate pid file \(pidFile): \(err)")
+    }
+
+    let bytes = Array("\(getpid())\n".utf8)
+    var offset = 0
+    while offset < bytes.count {
+        let written = bytes.withUnsafeBytes { raw in
+            write(fd, raw.baseAddress!.advanced(by: offset), bytes.count - offset)
+        }
+        if written < 0 {
+            if errno == EINTR { continue }
+            let err = String(cString: strerror(errno))
+            cleanupAndFail("could not write pid file \(pidFile): \(err)")
+        }
+        offset += written
+    }
+}
+
+private func removeOwnedPIDFile() {
+    var st = stat()
+    if lstat(pidFile, &st) == 0,
+       (st.st_mode & S_IFMT) == S_IFREG,
+       st.st_uid == geteuid()
+    {
+        unlink(pidFile)
     }
 }
 
@@ -169,7 +250,7 @@ private func restoreAndExit() {
     }
     releaseIdleAssertion()
     closeRootDomain()
-    unlink(pidFile)
+    removeOwnedPIDFile()
     fputs("lidawake: normal lid sleep restored\n", stderr)
     exit(0)
 }
@@ -183,16 +264,69 @@ private func clearStickyBit() {
     }
 }
 
-private func runningPID() -> pid_t? {
-    guard let text = try? String(contentsOfFile: pidFile, encoding: .utf8),
-          let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines))
+private func isLidawakeProcess(_ pid: pid_t) -> Bool {
+    guard pid > 0 else {
+        return false
+    }
+    var info = proc_bsdinfo()
+    let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+    let got = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, infoSize)
+    guard got == infoSize, info.pbi_uid == geteuid() else {
+        return false
+    }
+    var nameBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    let nameLen = proc_name(pid, &nameBuf, UInt32(nameBuf.count))
+    if nameLen > 0, String(cString: nameBuf) == "lidawake" {
+        return true
+    }
+    var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+    if pathLen > 0 {
+        return (String(cString: pathBuf) as NSString).lastPathComponent == "lidawake"
+    }
+    return false
+}
+
+private func readPIDFile() -> (pid: pid_t?, ownedRegularFile: Bool) {
+    let fd = open(pidFile, O_RDONLY | O_NOFOLLOW)
+    if fd < 0 {
+        return (nil, false)
+    }
+    defer { close(fd) }
+
+    var st = stat()
+    guard fstat(fd, &st) == 0,
+          (st.st_mode & S_IFMT) == S_IFREG,
+          st.st_uid == geteuid()
     else {
+        return (nil, false)
+    }
+
+    var buf = [UInt8](repeating: 0, count: 64)
+    let n = read(fd, &buf, buf.count)
+    guard n > 0 else {
+        return (nil, true)
+    }
+    let text = String(decoding: buf.prefix(n), as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let pid = pid_t(text), pid > 0 else {
+        return (nil, true)
+    }
+    return (pid, true)
+}
+
+private func runningPID() -> pid_t? {
+    let (maybePID, ownedRegularFile) = readPIDFile()
+    guard ownedRegularFile else {
         return nil
     }
-    if kill(pid, 0) == 0 {
+    guard let pid = maybePID else {
+        return nil
+    }
+    if kill(pid, 0) == 0, isLidawakeProcess(pid) {
         return pid
     }
-    unlink(pidFile)
+    removeOwnedPIDFile()
     return nil
 }
 
